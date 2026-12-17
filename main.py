@@ -31,6 +31,9 @@ OVERRIDES_PATH = os.path.join(SETTINGS_DIR, "controller_overrides.json")
 DECK_VID = "28de"
 DECK_PID = "1205"
 
+# Bus type from linux/input.h, the first field of an input device's PRODUCT.
+BUS_BLUETOOTH = 0x05
+
 VID_PID_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{4}$")
 
 
@@ -68,6 +71,14 @@ def _parse_product(product):
         return vid, pid
     except (ValueError, IndexError):
         return None
+
+
+def _is_bluetooth_product(product):
+    """True if a PRODUCT value (hex "bus/vid/pid/version") has the Bluetooth bus."""
+    try:
+        return int((product or "").split("/")[0], 16) == BUS_BLUETOOTH
+    except ValueError:
+        return False
 
 
 def _find_deck_hid_interfaces():
@@ -270,10 +281,14 @@ class Plugin:
         """True only if we can prove this input device is on an external peripheral.
 
         Walks the parent chain looking for either a non-Valve USB vendor or a
-        bluetooth-subsystem ancestor. Defaults to internal when neither is
-        found, so unrecognised internal buses (i2c, ACPI, virtual) never
-        trigger an unbind by accident. Wrapped in a defensive try/except so
-        a weird device can never crash the enumerate sweep.
+        bluetooth-subsystem ancestor, and also checks the device's own bus
+        type: BlueZ creates Bluetooth HID devices through uhid (LE always,
+        classic by default since 5.73), which puts them under
+        /devices/virtual/misc/uhid with no bluetooth ancestor.
+        Defaults to internal when none of these match, so unrecognised
+        internal buses (i2c, ACPI, virtual) never trigger an unbind by
+        accident. Wrapped in a defensive try/except so a weird device can
+        never crash the enumerate sweep.
         """
         try:
             chain = []
@@ -308,15 +323,22 @@ class Plugin:
                     node = node.parent
                 except Exception:
                     node = None
+            product = device.get("PRODUCT")
+            parsed = _parse_product(product)
+            # Valve IDs stay internal here, same as on USB.
+            bluetooth_bus = _is_bluetooth_product(product) and not (
+                parsed and parsed[0] == DECK_VID
+            )
             decky.logger.debug(
                 f"kbm classify {getattr(device, 'sys_name', '?')}: "
-                f"chain={' -> '.join(chain)} ext_via_usb={external_via_usb} bt={seen_bluetooth}"
+                f"chain={' -> '.join(chain)} ext_via_usb={external_via_usb} "
+                f"bt={seen_bluetooth} bt_bus={bluetooth_bus}"
             )
             if external_via_usb is True:
                 return True
             if external_via_usb is False:
                 return False
-            return seen_bluetooth
+            return seen_bluetooth or bluetooth_bus
         except Exception as e:
             decky.logger.error(
                 f"_is_external_input crashed on {getattr(device, 'sys_name', '?')}: {e}"
